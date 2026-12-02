@@ -9,15 +9,16 @@ import com.aetherproxy.app.data.model.ProxyProfile
 import com.aetherproxy.app.data.model.VpnSettings
 import com.aetherproxy.app.data.net.LatencyTester
 import com.aetherproxy.app.service.VpnController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.URL
 
 /**
- * One-tap diagnostics: network, DNS, server reachability, TLS, proxy, exit IP, leak signals.
+ * One-tap diagnostics. The UI process is excluded from its own VPN, so checks
+ * here must not mistake the phone's direct network path for the VPN exit path.
  */
 class DiagnoseRunner(
     private val context: Context,
@@ -34,12 +35,12 @@ class DiagnoseRunner(
         var report = DiagnoseReport(
             checks = listOf(
                 DiagnoseCheck("network", "Network connectivity"),
-                DiagnoseCheck("dns", "DNS resolution (${settings.dnsMode.name})"),
+                DiagnoseCheck("dns", "System DNS resolution (${settings.dnsMode.name} configured)"),
                 DiagnoseCheck("server", "Server reachability"),
                 DiagnoseCheck("tls", "TLS handshake"),
                 DiagnoseCheck("proxy", "Proxy / tunnel"),
-                DiagnoseCheck("exit", "Exit IP"),
-                DiagnoseCheck("leak", "DNS leak signal")
+                DiagnoseCheck("exit", "VPN exit IP"),
+                DiagnoseCheck("leak", "DNS leak signal (limited)")
             ),
             dnsMode = settings.dnsMode.name,
             intentMode = settings.intentMode.name,
@@ -65,16 +66,11 @@ class DiagnoseRunner(
         report = step(report, "proxy", onUpdate) { checkProxy() }
         report = step(report, "exit", onUpdate) {
             val exit = checkExitIp()
-            report = report.copy(
-                exitIp = exit.ip,
-                exitCountry = exit.country
-            )
+            report = report.copy(exitIp = exit.ip, exitCountry = exit.country)
             exit.result
         }
         onUpdate(report)
-        report = step(report, "leak", onUpdate) {
-            checkDnsLeak(settings, report.exitIp)
-        }
+        report = step(report, "leak", onUpdate) { checkDnsLeak(settings, report.exitIp) }
 
         return report.copy(finishedAt = System.currentTimeMillis()).also { onUpdate(it) }
     }
@@ -89,8 +85,12 @@ class DiagnoseRunner(
     ): DiagnoseReport {
         var next = report.withCheck(id) { it.copy(status = CheckStatus.RUNNING, detail = "Running…") }
         onUpdate(next)
-        val result = runCatching { block() }.getOrElse {
-            CheckResult(CheckStatus.FAIL, it.message ?: "Unexpected error")
+        val result = try {
+            block()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            CheckResult(CheckStatus.FAIL, error.message ?: "Unexpected error")
         }
         next = next.withCheck(id) { it.copy(status = result.status, detail = result.detail) }
         onUpdate(next)
@@ -113,16 +113,15 @@ class DiagnoseRunner(
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) add("VPN")
         }
         val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        val status = if (validated) CheckStatus.PASS else CheckStatus.WARN
         return CheckResult(
-            status,
+            if (validated) CheckStatus.PASS else CheckStatus.WARN,
             "Transports: ${transports.ifEmpty { listOf("unknown") }.joinToString(", ")}" +
                 if (!validated) " • not validated" else ""
         )
     }
 
     private suspend fun checkDns(settings: VpnSettings): CheckResult = withContext(Dispatchers.IO) {
-        val host = when (settings.dnsMode) {
+        val configuredHost = when (settings.dnsMode) {
             DnsMode.PLAIN -> settings.dns.trim().ifBlank { "1.1.1.1" }
                 .removePrefix("udp://").removePrefix("tcp://").substringBefore("/")
             DnsMode.DOH -> {
@@ -137,12 +136,12 @@ class DiagnoseRunner(
         val addrs = runCatching { InetAddress.getAllByName("one.one.one.one") }.getOrNull()
         val ms = System.currentTimeMillis() - start
         if (addrs.isNullOrEmpty()) {
-            CheckResult(CheckStatus.FAIL, "Could not resolve one.one.one.one (system DNS)")
+            CheckResult(CheckStatus.FAIL, "System DNS could not resolve one.one.one.one")
         } else {
             CheckResult(
                 CheckStatus.PASS,
-                "Resolved one.one.one.one → ${addrs.first().hostAddress} in ${ms} ms; " +
-                    "configured ${settings.dnsMode.name} server host=$host"
+                "System DNS resolved one.one.one.one → ${addrs.first().hostAddress} in ${ms} ms; " +
+                    "configured ${settings.dnsMode.name} server host=$configuredHost (not directly probed)"
             )
         }
     }
@@ -197,60 +196,48 @@ class DiagnoseRunner(
                 CheckStatus.WARN,
                 "Tunnel is ${status.state.name.lowercase()}"
             )
-            ConnectionState.ERROR -> CheckResult(
-                CheckStatus.FAIL,
-                status.error ?: "Tunnel error"
-            )
+            ConnectionState.ERROR -> CheckResult(CheckStatus.FAIL, status.error ?: "Tunnel error")
             else -> CheckResult(CheckStatus.WARN, "Not connected — proxy path not exercised")
         }
     }
 
     private data class ExitInfo(val result: CheckResult, val ip: String?, val country: String?)
 
-    private suspend fun checkExitIp(): ExitInfo = withContext(Dispatchers.IO) {
-        val endpoints = listOf(
-            "https://api.ipify.org",
-            "https://ifconfig.me/ip"
-        )
-        for (url in endpoints) {
-            val ip = runCatching {
-                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 5_000
-                    readTimeout = 5_000
-                    instanceFollowRedirects = true
-                    requestMethod = "GET"
-                }
-                conn.inputStream.bufferedReader().readText().trim().also { conn.disconnect() }
-            }.getOrNull()?.takeIf { it.matches(Regex("""\d{1,3}(\.\d{1,3}){3}""")) || it.contains(":") }
-            if (ip != null) {
-                return@withContext ExitInfo(
-                    CheckResult(CheckStatus.PASS, "Public IP $ip via $url"),
-                    ip,
-                    null
-                )
-            }
+    private suspend fun checkExitIp(): ExitInfo {
+        val status = vpnController.status.value
+        if (status.state != ConnectionState.CONNECTED) {
+            return ExitInfo(
+                CheckResult(CheckStatus.SKIPPED, "Connect the VPN to measure its exit IP"),
+                null,
+                null
+            )
         }
-        ExitInfo(CheckResult(CheckStatus.FAIL, "Could not determine public IP"), null, null)
+        val ip = status.exitIp
+        if (ip.isNullOrBlank()) {
+            return ExitInfo(
+                CheckResult(CheckStatus.WARN, "VPN is connected, but its SOCKS exit probe has not completed"),
+                null,
+                null
+            )
+        }
+        return ExitInfo(CheckResult(CheckStatus.PASS, "VPN exit IP $ip (measured through the tunnel)"), ip, status.exitCountry)
     }
 
     private suspend fun checkDnsLeak(settings: VpnSettings, exitIp: String?): CheckResult =
         withContext(Dispatchers.IO) {
             val connected = vpnController.status.value.state == ConnectionState.CONNECTED
             if (!connected) {
-                return@withContext CheckResult(
-                    CheckStatus.SKIPPED,
-                    "Connect first for a meaningful leak check"
-                )
+                return@withContext CheckResult(CheckStatus.SKIPPED, "Connect first for a meaningful leak check")
             }
             val resolved = runCatching {
                 InetAddress.getAllByName("whoami.akamai.net").mapNotNull { it.hostAddress }
             }.getOrDefault(emptyList())
             val detail = buildString {
                 append("Mode=${settings.dnsMode.name}, configured=${settings.dns}")
-                if (exitIp != null) append("; exit=$exitIp")
-                if (resolved.isNotEmpty()) append("; whoami.akamai.net → ${resolved.joinToString()}")
-                append(". For a full report open dnsleaktest.com while connected.")
+                if (exitIp != null) append("; VPN exit=$exitIp")
+                if (resolved.isNotEmpty()) append("; system resolver returned ${resolved.joinToString()}")
+                append(". This lookup cannot identify the DNS resolver or prove leak protection.")
             }
-            CheckResult(CheckStatus.PASS, detail)
+            CheckResult(CheckStatus.WARN, detail)
         }
 }
